@@ -365,18 +365,79 @@ async def part_b(questions: list) -> list[dict]:
         def urls(text: str) -> list[str]:
             return sorted(set(re.findall(r"https?://([^/\s)\]>]+)", text)))
 
+        resolution = question_json(question).get("resolution")
         rows.append(
             {
                 "post_id": question.id_of_post,
-                "old_first_line": old_text.strip().splitlines()[0] if old_text.strip() else "",
-                "new_first_line": new_text.strip().splitlines()[0] if new_text.strip() else "",
+                "resolution": resolution,
+                "old_first_line": first_line(old_text),
+                "new_first_line": first_line(new_text),
+                "new_latest_value_line": latest_value_line(new_text),
                 "old_domains": urls(old_text),
                 "new_domains": urls(new_text),
+                "old_official": [d for d in urls(old_text) if is_official(d)],
+                "new_official": [d for d in urls(new_text) if is_official(d)],
+                "new_latest_value_source_official": any(
+                    is_official(d)
+                    for d in re.findall(
+                        r"https?://([^/\s)\]>]+)", latest_value_line(new_text)
+                    )
+                ),
+                "old_answer_seen": answer_appears(old_text, resolution),
+                "new_answer_seen": answer_appears(new_text, resolution),
                 "old_text": old_text,
                 "new_text": new_text,
             }
         )
     return rows
+
+
+def first_line(text: str) -> str:
+    stripped = text.strip()
+    return stripped.splitlines()[0] if stripped else ""
+
+
+def latest_value_line(text: str) -> str:
+    for line in text.splitlines():
+        if "LATEST VALUE" in line:
+            return line.strip()
+    return ""
+
+
+OFFICIAL_SUFFIXES = (
+    ".gov", ".mil", ".int", ".europa.eu", ".go.jp", ".gc.ca", ".gov.uk",
+    ".gov.au", ".gouv.fr", ".bund.de", ".gob.mx", ".gov.cn", ".gov.in",
+    ".gov.br", ".federalreserve.gov", ".bankofengland.co.uk", ".boj.or.jp",
+    ".ecb.europa.eu", ".imf.org", ".worldbank.org", ".oecd.org", ".un.org",
+    ".who.int", ".destatis.de", ".insee.fr", ".ons.gov.uk", ".stat.go.jp",
+)
+
+
+def is_official(domain: str) -> bool:
+    """Rough check for a government, central-bank or international-agency site."""
+    host = "." + domain.lower().split(":")[0]
+    return any(host.endswith(suffix) for suffix in OFFICIAL_SUFFIXES) or bool(
+        re.search(r"\.gov\.[a-z]{2}$", host)
+    )
+
+
+def answer_appears(text: str, resolution: str | None) -> bool:
+    """Whether the resolved value shows up in the text (hindsight leak)."""
+    try:
+        value = float(resolution)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    candidates = {f"{value:g}", f"{value:,.0f}", f"{value:.0f}", f"{value:,.1f}",
+                  f"{value:.1f}", f"{value:,.2f}", f"{value:.2f}"}
+    if value >= 1e6:
+        candidates |= {f"{value / 1e6:.1f} million", f"{value / 1e6:.2f} million"}
+    if value >= 1e9:
+        candidates |= {f"{value / 1e9:.1f} billion", f"{value / 1e9:.2f} billion"}
+    normalized = text.replace(" ", "")
+    return any(
+        re.search(r"(?<![\d.,])" + re.escape(c) + r"(?![\d])", normalized)
+        for c in candidates
+    )
 
 
 ############################## part C: back-test ##############################
@@ -489,33 +550,74 @@ def report(a_rows, b_rows, c, cost) -> str:
         lines.append(
             f"New-prompt rationales mentioning stale data / widening: {row['new_prompt_mentions_stale']}"
         )
-    lines += ["", "## B. Re-research today (may contain the answer; no forecasts made)", ""]
+    lines += [
+        "",
+        "## B. Re-research today: behaviour only, no scores",
+        "",
+        "The questions have resolved, so searches can find the answer. "
+        "ANSWER SEEN marks research where the resolved value appears in the text. "
+        "Official = government / central bank / international agency domain (rough check).",
+        "",
+        "| post | answer seen (old / new) | (a) new LATEST VALUE line | (b) official sources old | (b) official sources new | LATEST VALUE cites official |",
+        "|---|---|---|---|---|---|",
+    ]
+    for row in b_rows:
+        seen = (
+            f"{'ANSWER SEEN' if row['old_answer_seen'] else 'no'} / "
+            f"{'ANSWER SEEN' if row['new_answer_seen'] else 'no'}"
+        )
+        lines.append(
+            f"| {row['post_id']} | {seen} | `{(row['new_latest_value_line'] or '(missing)')[:160]}` | "
+            f"{', '.join(row['old_official']) or '-'} | {', '.join(row['new_official']) or '-'} | "
+            f"{'yes' if row['new_latest_value_source_official'] else 'no'} |"
+        )
+    lines.append("")
     for row in b_rows:
         lines += [
-            f"### {row['post_id']}",
-            f"- old first line: `{row['old_first_line'][:200]}`",
-            f"- new first line: `{row['new_first_line'][:200]}`",
-            f"- old sources: {', '.join(row['old_domains']) or '-'}",
-            f"- new sources: {', '.join(row['new_domains']) or '-'}",
-            "",
+            f"- {row['post_id']} all sources, old: {', '.join(row['old_domains']) or '-'}",
+            f"- {row['post_id']} all sources, new: {', '.join(row['new_domains']) or '-'}",
         ]
     qs = c["questions"]
     lines += [
+        "",
         "## C. Back-test on every resolved numeric/discrete question (posted forecasts)",
         "",
-        f"{len(qs)} questions.",
-        "",
-        "| setting | mean change in log score | better | worse |",
-        "|---|---|---|---|",
+        f"{len(qs)} questions. Change in log score per question (positive = better). "
+        "Hit = the answer fell inside the posted forecast's range; miss = outside. "
+        "Shown for two ranges: 25-75 and 10-90.",
     ]
-    for label, stretch, _ in VARIANTS[1:]:
-        ref = "six_point_reference" if stretch != 1.0 else "none"
-        diffs = [q[label] - q[ref] for q in qs]
-        if diffs:
+    for low, high in ((0.25, 0.75), (0.10, 0.90)):
+        hits = [q for q in qs if low <= q["answer_position"] <= high]
+        misses = [q for q in qs if not (low <= q["answer_position"] <= high)]
+        lines += [
+            "",
+            f"### Range {low:.0%}-{high:.0%}: {len(hits)} hits, {len(misses)} misses",
+            "",
+            "| setting | hits: total change | hits: mean | misses: total change | misses: mean | all: total | all: mean |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for label, stretch, _ in VARIANTS[1:]:
+            ref = "six_point_reference" if stretch != 1.0 else "none"
+            h = [q[label] - q[ref] for q in hits]
+            m = [q[label] - q[ref] for q in misses]
+            a = h + m
+            if not a:
+                continue
+
+            def tot(x):
+                return f"{sum(x):+.3f}" if x else "-"
+
+            def avg(x):
+                return f"{np.mean(x):+.4f}" if x else "-"
+
             lines.append(
-                f"| {label} (vs {ref}) | {np.mean(diffs):+.4f} | "
-                f"{sum(d > 1e-9 for d in diffs)} | {sum(d < -1e-9 for d in diffs)} |"
+                f"| {label} | {tot(h)} | {avg(h)} | {tot(m)} | {avg(m)} | {tot(a)} | {avg(a)} |"
             )
+    lines += [
+        "",
+        "B variants are compared with the same forecast read at 10/20/40/60/80/90 and "
+        "rebuilt without stretching; C variants with the posted forecast rebuilt without mixing.",
+    ]
     positions = [q["answer_position"] for q in qs]
     if positions:
         outside_mid = sum(p < 0.25 or p > 0.75 for p in positions)
