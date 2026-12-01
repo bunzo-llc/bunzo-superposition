@@ -326,6 +326,22 @@ async def part_a(client: ReviewClient, questions: list) -> list[dict]:
         finally:
             freeze_today(None)
 
+        for version, results in (("old", old), ("new", new)):
+            for r in results:
+                print(
+                    "RAW_FORECAST "
+                    + json.dumps(
+                        {
+                            "post_id": question.id_of_post,
+                            "version": version,
+                            "percentiles": [
+                                [p.percentile, p.value]
+                                for p in r.prediction_value.declared_percentiles
+                            ],
+                        }
+                    ),
+                    flush=True,
+                )
         if old:
             agg = await aggregate([r.prediction_value for r in old], question)
             row["results"]["old prompt"] = summarize(cdf_of(agg), question, res_loc)
@@ -417,7 +433,7 @@ def is_official(domain: str) -> bool:
     """Rough check for a government, central-bank or international-agency site."""
     host = "." + domain.lower().split(":")[0]
     return any(host.endswith(suffix) for suffix in OFFICIAL_SUFFIXES) or bool(
-        re.search(r"\.gov\.[a-z]{2}$", host)
+        re.search(r"\.govt?\.[a-z]{2}$", host)
     )
 
 
@@ -449,10 +465,6 @@ async def part_c(client: ReviewClient) -> dict:
         allowed_types=["numeric", "discrete"],
         is_previously_forecasted_by_user=True,
         group_question_mode="unpack_subquestions",
-        allowed_tournaments=[
-            MetaculusClient.CURRENT_AI_COMPETITION_ID,
-            MetaculusClient.CURRENT_MINIBENCH_ID,
-        ],
     )
     listed = await client.get_questions_matching_filter(
         api_filter, num_questions=1000, error_if_question_target_missed=False
@@ -492,11 +504,18 @@ async def part_c(client: ReviewClient) -> dict:
                 question,
                 res_loc,
             )["log_score"]
+            resolution = qjson.get("resolution")
             per_question.append(
                 {
                     "post_id": question.id_of_post,
                     "question_id": question.id_of_question,
                     "title": question.question_text,
+                    "resolution": resolution,
+                    "outside_range": res_loc < 0 or res_loc > 1,
+                    "bounds": f"{'(' if question.open_lower_bound else '['}"
+                    f"{question.lower_bound:g}, {question.upper_bound:g}"
+                    f"{')' if question.open_upper_bound else ']'}",
+                    "project": ((question.api_json.get("projects") or {}).get("default_project") or {}).get("slug"),
                     "answer_position": summarize(cdf, question, res_loc)["answer_position"],
                     "posted": summarize(cdf, question, res_loc)["log_score"],
                     "six_point_reference": six_ref,
@@ -613,6 +632,26 @@ def report(a_rows, b_rows, c, cost) -> str:
             lines.append(
                 f"| {label} | {tot(h)} | {avg(h)} | {tot(m)} | {avg(m)} | {tot(a)} | {avg(a)} |"
             )
+    lines += [
+        "",
+        "### Per question",
+        "",
+        "| post | project | bounds | resolved | outside range | answer pos. | "
+        + " | ".join(label for label, _, _ in VARIANTS[1:])
+        + " |",
+        "|---|---|---|---|---|---|" + "---|" * (len(VARIANTS) - 1),
+    ]
+    for q in sorted(qs, key=lambda q: q["answer_position"]):
+        deltas = []
+        for label, stretch, _ in VARIANTS[1:]:
+            ref = "six_point_reference" if stretch != 1.0 else "none"
+            deltas.append(f"{q[label] - q[ref]:+.3f}")
+        lines.append(
+            f"| {q['post_id']} | {q['project']} | {q['bounds']} | {q['resolution']} | "
+            f"{'yes' if q['outside_range'] else 'no'} | {q['answer_position']:.3f} | "
+            + " | ".join(deltas)
+            + " |"
+        )
     lines += [
         "",
         "B variants are compared with the same forecast read at 10/20/40/60/80/90 and "

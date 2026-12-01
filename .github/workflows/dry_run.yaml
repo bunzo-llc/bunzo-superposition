@@ -36,10 +36,12 @@ jobs:
       - name: Keep the old bot next to the new one
         run: git show origin/main:main.py > main_before.py
       - name: Dry run
-        run: poetry run python dry_run.py
+        run: poetry run python dry_run.py --parts "$DRY_RUN_PARTS"
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # A = replay (LLM), B = re-research (LLM), C = back-test (no LLM)
+          DRY_RUN_PARTS: C
       - name: Show the report in the run page
         if: always()
         run: test -f dry_run_report.md && cat dry_run_report.md >> $GITHUB_STEP_SUMMARY || true

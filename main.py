@@ -756,14 +756,38 @@ def widen_numeric_forecast(
 
     stretch: each stated value moves away from the median by this factor
         (1.3 makes every distance from the median 30% longer). The median stays.
-    uniform_weight: after that, this share of the probability is spread evenly
-        over the question's range (on the question's own axis, so log-scaled
-        questions are spread evenly in log terms). The rest keeps its shape.
+    uniform_weight: after that, this share of the probability inside the
+        question's range is spread evenly over the range (on the question's own
+        axis, so log-scaled questions are spread evenly in log terms). The rest
+        keeps its shape. Probability the forecaster put below or above an open
+        bound is left exactly as it was.
 
     With stretch=1.0 and uniform_weight=0.0 this is exactly the old behaviour.
     Mixing the same share into each forecaster and then taking the median gives
     the same result as mixing into the median, so the aggregation is unaffected.
     """
+    original = NumericDistribution.from_question(percentiles, question)
+    if stretch == 1.0 and uniform_weight <= 0.0:
+        return original
+    try:
+        widened = _widen(percentiles, question, stretch, uniform_weight)
+        widened.get_cdf()  # the same validation Metaculus posting goes through
+        return widened
+    except Exception as e:
+        # Never lose a forecast over this: post the forecaster's own distribution.
+        logger.warning(
+            f"Could not widen the forecast for {question.page_url}, using it as given: "
+            f"{type(e).__name__}: {e}"
+        )
+        return original
+
+
+def _widen(
+    percentiles: list[Percentile],
+    question: NumericQuestion,
+    stretch: float,
+    uniform_weight: float,
+) -> NumericDistribution:
     if stretch != 1.0:
         percentiles = _stretch_percentiles(percentiles, question, stretch)
     distribution = NumericDistribution.from_question(percentiles, question)
@@ -771,15 +795,35 @@ def widen_numeric_forecast(
         return distribution
     cdf = distribution.get_cdf()
     last = len(cdf) - 1
+    below = cdf[0].percentile  # P(outcome < lower bound)
+    inside = cdf[-1].percentile - below  # P(outcome within the range)
     mixed = [
         Percentile(
             value=point.value,
-            percentile=(1 - uniform_weight) * point.percentile
-            + uniform_weight * index / last,
+            percentile=below
+            + (1 - uniform_weight) * (point.percentile - below)
+            + uniform_weight * inside * index / last,
         )
         for index, point in enumerate(cdf)
     ]
-    return NumericDistribution.from_question(mixed, question)
+    return NumericDistribution.from_question(_thin_flat_stretches(mixed), question)
+
+
+def _thin_flat_stretches(points: list[Percentile]) -> list[Percentile]:
+    """
+    Drop points that sit closer than the library allows (5e-5) to the previous
+    kept point. These are only in nearly flat stretches, where the line between
+    the kept neighbours is the same distribution to within that tolerance.
+    """
+    min_step = 6e-5
+    kept = [points[0]]
+    for point in points[1:-1]:
+        if point.percentile - kept[-1].percentile >= min_step:
+            kept.append(point)
+    while len(kept) > 1 and points[-1].percentile - kept[-1].percentile < min_step:
+        kept.pop()
+    kept.append(points[-1])
+    return kept
 
 
 def _stretch_percentiles(
@@ -789,9 +833,26 @@ def _stretch_percentiles(
     heights = [p.percentile for p in ordered]
     values = [p.value for p in ordered]
     median = float(np.interp(0.5, heights, values))
-    # Stay strictly inside the question's range so the result is always valid.
-    margin = (question.upper_bound - question.lower_bound) * 1e-3
-    low, high = question.lower_bound + margin, question.upper_bound - margin
+    # A closed bound cannot be crossed; an open one can, as far as Metaculus
+    # accepts (the library rejects values more than 2 ranges beyond a bound).
+    width = question.upper_bound - question.lower_bound
+    margin = width * 1e-3
+    low = (
+        question.lower_bound - 1.5 * width
+        if question.open_lower_bound
+        else question.lower_bound + margin
+    )
+    high = (
+        question.upper_bound + 1.5 * width
+        if question.open_upper_bound
+        else question.upper_bound - margin
+    )
+    if question.zero_point is not None:
+        # Log-scaled: never reach or cross the zero point.
+        if question.zero_point < question.lower_bound:
+            low = max(low, question.zero_point + margin)
+        else:
+            high = min(high, question.zero_point - margin)
     stretched = [
         Percentile(
             percentile=p.percentile,
