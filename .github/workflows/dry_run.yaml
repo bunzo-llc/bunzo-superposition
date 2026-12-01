@@ -1,0 +1,54 @@
+name: Dry run numeric fixes (branch only, delete before merging)
+
+# Runs only on a push to this branch or by hand. No schedule.
+# Posts nothing to Metaculus: see dry_run.py (publish_reports_to_metaculus=False,
+# and every write to metaculus.com raises before it is sent).
+on:
+  push:
+    branches:
+      - claude/stoic-euler-l0wmda
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  dry_run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+          installer-parallel: true
+      - name: Install dependencies
+        run: poetry install --no-interaction --no-root --with integrations
+      - name: Keep the old bot next to the new one
+        run: git show origin/main:main.py > main_before.py
+      - name: Dry run
+        run: poetry run python dry_run.py
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - name: Show the report in the run page
+        if: always()
+        run: test -f dry_run_report.md && cat dry_run_report.md >> $GITHUB_STEP_SUMMARY || true
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run
+          path: |
+            dry_run_report.md
+            dry_run_details.json
+          retention-days: 30

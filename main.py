@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 import dotenv
+import numpy as np
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -129,6 +130,12 @@ class FallTemplateBot2026(ForecastBot):
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
+    # Numeric and discrete questions keep some probability outside the range the
+    # forecaster gave (see widen_numeric_forecast). Date questions are not touched.
+    # stretch: multiply each stated percentile's distance from the median (1.0 = off).
+    # uniform_weight: share of probability spread evenly over the question's range (0.0 = off).
+    _numeric_tail_stretch = 1.0
+    _numeric_uniform_weight = 0.05
 
     ##################################### FAILURE TRACKING #####################################
 
@@ -218,6 +225,21 @@ class FallTemplateBot2026(ForecastBot):
             Clearly separate what your searches found from anything you are recalling from memory, and say so when a search found nothing useful.
             """
         )
+        if isinstance(question, NumericQuestion):
+            # Numeric and discrete questions only. Every other question type gets
+            # the prompt above unchanged.
+            prompt += "\n\n" + clean_indents(
+                """
+                This question asks for a number, so two more rules apply.
+
+                Official statistics: if the answer comes from an official statistic (a government agency, central bank, statistics office, USDA or similar report), aim your searches at the publisher's own release page or data table, not at news articles or sites that repeat the number. Put the agency's name and the report's title, or the agency's website domain, in the search query. Take the number from the publisher's page when a search returns it. Use a secondary site only when the publisher's page did not come up, and say so.
+
+                Latest value: the very first line of your rundown must be one of these two, filled in:
+                LATEST VALUE: <value> (<period it covers>, published <date>, <source URL>)
+                LATEST VALUE: NOT FOUND (most recent value found: <value> for <period>, <source URL>)
+                "Latest" means the most recent published figure of the exact series the resolution criteria use. If your searches did not return that figure, write NOT FOUND, even if you know an older one. Do not fill the gap with an estimate.
+                """
+            )
         return prompt
 
     ##################################### BINARY QUESTIONS #####################################
@@ -414,6 +436,8 @@ class FallTemplateBot2026(ForecastBot):
             {self._get_conditional_disclaimer_if_necessary(question)}
             You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
 
+            Stale data: if your research assistant's LATEST VALUE line says NOT FOUND, or the research gives no figure for the most recent period of the series this question measures, you are forecasting from out-of-date numbers. In that case widen your whole distribution, the 10th and 90th percentiles most of all, to cover how far the number may have moved since the last figure you have, and say in your rationale that you did so.
+
             The last thing you write is your final answer as:
             "
             Percentile 10: XX (lowest number value)
@@ -456,7 +480,12 @@ class FallTemplateBot2026(ForecastBot):
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
-        prediction = NumericDistribution.from_question(percentile_list, question)
+        prediction = widen_numeric_forecast(
+            percentile_list,
+            question,
+            stretch=self._numeric_tail_stretch,
+            uniform_weight=self._numeric_uniform_weight,
+        )
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -713,6 +742,71 @@ class FallTemplateBot2026(ForecastBot):
             You never re-forecast the parent question under any circumstances, but you use probabilistic reasoning, strongly considering the parent question's resolution, to forecast the child question.
             """
         )
+
+
+def widen_numeric_forecast(
+    percentiles: list[Percentile],
+    question: NumericQuestion,
+    stretch: float = 1.0,
+    uniform_weight: float = 0.0,
+) -> NumericDistribution:
+    """
+    Turn a forecaster's stated percentiles into a distribution that keeps some
+    probability outside the range the forecaster gave.
+
+    stretch: each stated value moves away from the median by this factor
+        (1.3 makes every distance from the median 30% longer). The median stays.
+    uniform_weight: after that, this share of the probability is spread evenly
+        over the question's range (on the question's own axis, so log-scaled
+        questions are spread evenly in log terms). The rest keeps its shape.
+
+    With stretch=1.0 and uniform_weight=0.0 this is exactly the old behaviour.
+    Mixing the same share into each forecaster and then taking the median gives
+    the same result as mixing into the median, so the aggregation is unaffected.
+    """
+    if stretch != 1.0:
+        percentiles = _stretch_percentiles(percentiles, question, stretch)
+    distribution = NumericDistribution.from_question(percentiles, question)
+    if uniform_weight <= 0.0:
+        return distribution
+    cdf = distribution.get_cdf()
+    last = len(cdf) - 1
+    mixed = [
+        Percentile(
+            value=point.value,
+            percentile=(1 - uniform_weight) * point.percentile
+            + uniform_weight * index / last,
+        )
+        for index, point in enumerate(cdf)
+    ]
+    return NumericDistribution.from_question(mixed, question)
+
+
+def _stretch_percentiles(
+    percentiles: list[Percentile], question: NumericQuestion, stretch: float
+) -> list[Percentile]:
+    ordered = sorted(percentiles, key=lambda p: p.percentile)
+    heights = [p.percentile for p in ordered]
+    values = [p.value for p in ordered]
+    median = float(np.interp(0.5, heights, values))
+    # Stay strictly inside the question's range so the result is always valid.
+    margin = (question.upper_bound - question.lower_bound) * 1e-3
+    low, high = question.lower_bound + margin, question.upper_bound - margin
+    stretched = [
+        Percentile(
+            percentile=p.percentile,
+            value=min(high, max(low, median + stretch * (p.value - median))),
+        )
+        for p in ordered
+    ]
+    # Clipping can make neighbours equal; keep values strictly increasing.
+    for i in range(1, len(stretched)):
+        if stretched[i].value <= stretched[i - 1].value:
+            stretched[i] = Percentile(
+                percentile=stretched[i].percentile,
+                value=stretched[i - 1].value + margin * 1e-3,
+            )
+    return stretched
 
 
 def make_anthropic_llms() -> dict[str, GeneralLlm]:
