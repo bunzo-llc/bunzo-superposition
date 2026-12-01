@@ -470,6 +470,17 @@ async def part_c(client: ReviewClient) -> dict:
         api_filter, num_questions=1000, error_if_question_target_missed=False
     )
     per_question = []
+    fallbacks: list[dict] = []
+
+    class FallbackRecorder(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            message = record.getMessage()
+            if message.startswith("Could not widen"):
+                fallbacks.append({"variant": current_variant[0], "message": message[:300]})
+
+    current_variant = [""]
+    recorder = FallbackRecorder()
+    after.logger.addHandler(recorder)
     for listed_q in listed:
         try:
             fetched = client.get_question_by_post_id(
@@ -489,6 +500,7 @@ async def part_c(client: ReviewClient) -> dict:
             scores = {}
             six_ref = None
             for label, stretch, weight in VARIANTS:
+                current_variant[0] = f"{question.id_of_post}: {label}"
                 dist = variant_from_posted(cdf, question, stretch, weight)
                 scores[label] = summarize(cdf_of(dist), question, res_loc)["log_score"]
             # Reference for the stretch variants: the same 6-point reading, unstretched.
@@ -524,7 +536,8 @@ async def part_c(client: ReviewClient) -> dict:
             )
         except Exception as e:  # one bad question must not stop the back-test
             logger.warning(f"back-test skipped post {listed_q.id_of_post}: {e}")
-    return {"questions": per_question}
+    after.logger.removeHandler(recorder)
+    return {"questions": per_question, "fallbacks": fallbacks}
 
 
 ############################## report ##############################
@@ -657,6 +670,17 @@ def report(a_rows, b_rows, c, cost) -> str:
         "B variants are compared with the same forecast read at 10/20/40/60/80/90 and "
         "rebuilt without stretching; C variants with the posted forecast rebuilt without mixing.",
     ]
+    fallbacks = c.get("fallbacks", [])
+    fallback_posts = sorted({f["variant"].split(":")[0] for f in fallbacks})
+    lines += [
+        "",
+        f"Widening failed validation and fell back to the unwidened forecast: "
+        f"{len(fallback_posts)} of {len(qs)} questions"
+        + (f" ({', '.join(fallback_posts)})" if fallback_posts else "")
+        + ".",
+    ]
+    for f in fallbacks:
+        lines.append(f"- {f['variant']}")
     positions = [q["answer_position"] for q in qs]
     if positions:
         outside_mid = sum(p < 0.25 or p > 0.75 for p in positions)
