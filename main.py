@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Literal
@@ -129,6 +130,10 @@ class FallTemplateBot2026(ForecastBot):
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
+    # Numeric and discrete questions whose research opens with "LATEST VALUE: NOT FOUND"
+    # get this share of probability spread evenly over the question's range (see
+    # widen_numeric_forecast). Every other forecast is posted exactly as the forecaster gave it.
+    _stale_data_uniform_weight = 0.10
 
     ##################################### FAILURE TRACKING #####################################
 
@@ -218,6 +223,21 @@ class FallTemplateBot2026(ForecastBot):
             Clearly separate what your searches found from anything you are recalling from memory, and say so when a search found nothing useful.
             """
         )
+        if isinstance(question, NumericQuestion):
+            # Numeric and discrete questions only. Every other question type gets
+            # the prompt above unchanged.
+            prompt += "\n\n" + clean_indents(
+                """
+                This question asks for a number, so two more rules apply.
+
+                Official statistics: if the answer comes from an official statistic (a government agency, central bank, statistics office, USDA or similar report), aim your searches at the publisher's own release page or data table, not at news articles or sites that repeat the number. Put the agency's name and the report's title, or the agency's website domain, in the search query. Take the number from the publisher's page when a search returns it. Use a secondary site only when the publisher's page did not come up, and say so.
+
+                Latest value: the very first line of your rundown must be one of these two, filled in:
+                LATEST VALUE: <value> (<period it covers>, published <date>, <source URL>)
+                LATEST VALUE: NOT FOUND (most recent value found: <value> for <period>, <source URL>)
+                "Latest" means the most recent published figure of the exact series the resolution criteria use. If your searches did not return that figure, write NOT FOUND, even if you know an older one. Do not fill the gap with an estimate.
+                """
+            )
         return prompt
 
     ##################################### BINARY QUESTIONS #####################################
@@ -414,6 +434,8 @@ class FallTemplateBot2026(ForecastBot):
             {self._get_conditional_disclaimer_if_necessary(question)}
             You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
 
+            Stale data: if your research assistant's LATEST VALUE line says NOT FOUND, or the research gives no figure for the most recent period of the series this question measures, you are forecasting from out-of-date numbers. In that case widen your whole distribution, the 10th and 90th percentiles most of all, to cover how far the number may have moved since the last figure you have, and say in your rationale that you did so.
+
             The last thing you write is your final answer as:
             "
             Percentile 10: XX (lowest number value)
@@ -425,12 +447,24 @@ class FallTemplateBot2026(ForecastBot):
             "
             """
         )
-        return await self._numeric_prompt_to_forecast(question, prompt)
+        uniform_weight = 0.0
+        if not has_latest_value_line(research):
+            logger.warning(f"Missing LATEST VALUE line for URL {question.page_url}")
+        elif latest_value_not_found(research):
+            uniform_weight = self._stale_data_uniform_weight
+            logger.info(
+                f"Stale data: LATEST VALUE NOT FOUND for URL {question.page_url}; "
+                f"spreading {uniform_weight:.0%} of the forecast over the range."
+            )
+        return await self._numeric_prompt_to_forecast(
+            question, prompt, uniform_weight=uniform_weight
+        )
 
     async def _numeric_prompt_to_forecast(
         self,
         question: NumericQuestion,
         prompt: str,
+        uniform_weight: float = 0.0,
     ) -> ReasonedPrediction[NumericDistribution]:
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
@@ -456,7 +490,7 @@ class FallTemplateBot2026(ForecastBot):
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
-        prediction = NumericDistribution.from_question(percentile_list, question)
+        prediction = widen_numeric_forecast(percentile_list, question, uniform_weight)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -713,6 +747,99 @@ class FallTemplateBot2026(ForecastBot):
             You never re-forecast the parent question under any circumstances, but you use probabilistic reasoning, strongly considering the parent question's resolution, to forecast the child question.
             """
         )
+
+
+def _first_research_line(research: str) -> str:
+    """The first non-empty line of the research, without markdown decoration."""
+    for line in research.splitlines():
+        text = line.strip().lstrip("#>*-_` ").strip()
+        if text:
+            return text
+    return ""
+
+
+def has_latest_value_line(research: str) -> bool:
+    """Whether the research opens with the LATEST VALUE line numeric questions ask for."""
+    return bool(re.match(r"LATEST VALUE", _first_research_line(research), re.IGNORECASE))
+
+
+def latest_value_not_found(research: str) -> bool:
+    """
+    Whether the research opens with "LATEST VALUE: NOT FOUND", the line the
+    researcher is told to write for numeric questions when its searches did not
+    return the latest figure. Markdown decoration around the line is ignored.
+    """
+    return bool(
+        re.match(r"LATEST VALUE\W*NOT FOUND", _first_research_line(research), re.IGNORECASE)
+    )
+
+
+def widen_numeric_forecast(
+    percentiles: list[Percentile],
+    question: NumericQuestion,
+    uniform_weight: float = 0.0,
+) -> NumericDistribution:
+    """
+    Turn a forecaster's stated percentiles into a distribution, spreading
+    `uniform_weight` of the probability inside the question's range evenly over
+    the range (on the question's own axis, so log-scaled questions are spread
+    evenly in log terms). The rest keeps its shape, and probability put below or
+    above an open bound is left exactly as it was.
+
+    With uniform_weight=0.0 this is exactly the old behaviour. Mixing the same
+    share into each forecaster and then taking the median gives the same result
+    as mixing into the median, so the aggregation is unaffected.
+    """
+    original = NumericDistribution.from_question(percentiles, question)
+    if uniform_weight <= 0.0:
+        return original
+    try:
+        widened = _mix_uniform(original, question, uniform_weight)
+        widened.get_cdf()  # the same validation Metaculus posting goes through
+        return widened
+    except Exception as e:
+        # Never lose a forecast over this: post the forecaster's own distribution.
+        logger.warning(
+            f"Could not widen the forecast for {question.page_url}, using it as given: "
+            f"{type(e).__name__}: {e}"
+        )
+        return original
+
+
+def _mix_uniform(
+    distribution: NumericDistribution, question: NumericQuestion, uniform_weight: float
+) -> NumericDistribution:
+    cdf = distribution.get_cdf()
+    last = len(cdf) - 1
+    below = cdf[0].percentile  # P(outcome < lower bound)
+    inside = cdf[-1].percentile - below  # P(outcome within the range)
+    mixed = [
+        Percentile(
+            value=point.value,
+            percentile=below
+            + (1 - uniform_weight) * (point.percentile - below)
+            + uniform_weight * inside * index / last,
+        )
+        for index, point in enumerate(cdf)
+    ]
+    return NumericDistribution.from_question(_thin_flat_stretches(mixed), question)
+
+
+def _thin_flat_stretches(points: list[Percentile]) -> list[Percentile]:
+    """
+    Drop points that sit closer than the library allows (5e-5) to the previous
+    kept point. These are only in nearly flat stretches, where the line between
+    the kept neighbours is the same distribution to within that tolerance.
+    """
+    min_step = 6e-5
+    kept = [points[0]]
+    for point in points[1:-1]:
+        if point.percentile - kept[-1].percentile >= min_step:
+            kept.append(point)
+    while len(kept) > 1 and points[-1].percentile - kept[-1].percentile < min_step:
+        kept.pop()
+    kept.append(points[-1])
+    return kept
 
 
 def make_anthropic_llms() -> dict[str, GeneralLlm]:
