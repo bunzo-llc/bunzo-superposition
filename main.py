@@ -1,12 +1,12 @@
 import argparse
 import asyncio
 import logging
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Literal
 
 import dotenv
-import numpy as np
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -130,12 +130,10 @@ class FallTemplateBot2026(ForecastBot):
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
-    # Numeric and discrete questions keep some probability outside the range the
-    # forecaster gave (see widen_numeric_forecast). Date questions are not touched.
-    # stretch: multiply each stated percentile's distance from the median (1.0 = off).
-    # uniform_weight: share of probability spread evenly over the question's range (0.0 = off).
-    _numeric_tail_stretch = 1.0
-    _numeric_uniform_weight = 0.05
+    # Numeric and discrete questions whose research opens with "LATEST VALUE: NOT FOUND"
+    # get this share of probability spread evenly over the question's range (see
+    # widen_numeric_forecast). Every other forecast is posted exactly as the forecaster gave it.
+    _stale_data_uniform_weight = 0.10
 
     ##################################### FAILURE TRACKING #####################################
 
@@ -449,12 +447,22 @@ class FallTemplateBot2026(ForecastBot):
             "
             """
         )
-        return await self._numeric_prompt_to_forecast(question, prompt)
+        uniform_weight = 0.0
+        if latest_value_not_found(research):
+            uniform_weight = self._stale_data_uniform_weight
+            logger.info(
+                f"Stale data: LATEST VALUE NOT FOUND for URL {question.page_url}; "
+                f"spreading {uniform_weight:.0%} of the forecast over the range."
+            )
+        return await self._numeric_prompt_to_forecast(
+            question, prompt, uniform_weight=uniform_weight
+        )
 
     async def _numeric_prompt_to_forecast(
         self,
         question: NumericQuestion,
         prompt: str,
+        uniform_weight: float = 0.0,
     ) -> ReasonedPrediction[NumericDistribution]:
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
@@ -480,12 +488,7 @@ class FallTemplateBot2026(ForecastBot):
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
-        prediction = widen_numeric_forecast(
-            percentile_list,
-            question,
-            stretch=self._numeric_tail_stretch,
-            uniform_weight=self._numeric_uniform_weight,
-        )
+        prediction = widen_numeric_forecast(percentile_list, question, uniform_weight)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -744,33 +747,41 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+def latest_value_not_found(research: str) -> bool:
+    """
+    Whether the research opens with "LATEST VALUE: NOT FOUND", the line the
+    researcher is told to write for numeric questions when its searches did not
+    return the latest figure. Markdown decoration around the line is ignored.
+    """
+    for line in research.splitlines():
+        text = line.strip().lstrip("#>*-_` ").strip()
+        if not text:
+            continue
+        return bool(re.match(r"LATEST VALUE\W*NOT FOUND", text, re.IGNORECASE))
+    return False
+
+
 def widen_numeric_forecast(
     percentiles: list[Percentile],
     question: NumericQuestion,
-    stretch: float = 1.0,
     uniform_weight: float = 0.0,
 ) -> NumericDistribution:
     """
-    Turn a forecaster's stated percentiles into a distribution that keeps some
-    probability outside the range the forecaster gave.
+    Turn a forecaster's stated percentiles into a distribution, spreading
+    `uniform_weight` of the probability inside the question's range evenly over
+    the range (on the question's own axis, so log-scaled questions are spread
+    evenly in log terms). The rest keeps its shape, and probability put below or
+    above an open bound is left exactly as it was.
 
-    stretch: each stated value moves away from the median by this factor
-        (1.3 makes every distance from the median 30% longer). The median stays.
-    uniform_weight: after that, this share of the probability inside the
-        question's range is spread evenly over the range (on the question's own
-        axis, so log-scaled questions are spread evenly in log terms). The rest
-        keeps its shape. Probability the forecaster put below or above an open
-        bound is left exactly as it was.
-
-    With stretch=1.0 and uniform_weight=0.0 this is exactly the old behaviour.
-    Mixing the same share into each forecaster and then taking the median gives
-    the same result as mixing into the median, so the aggregation is unaffected.
+    With uniform_weight=0.0 this is exactly the old behaviour. Mixing the same
+    share into each forecaster and then taking the median gives the same result
+    as mixing into the median, so the aggregation is unaffected.
     """
     original = NumericDistribution.from_question(percentiles, question)
-    if stretch == 1.0 and uniform_weight <= 0.0:
+    if uniform_weight <= 0.0:
         return original
     try:
-        widened = _widen(percentiles, question, stretch, uniform_weight)
+        widened = _mix_uniform(original, question, uniform_weight)
         widened.get_cdf()  # the same validation Metaculus posting goes through
         return widened
     except Exception as e:
@@ -782,17 +793,9 @@ def widen_numeric_forecast(
         return original
 
 
-def _widen(
-    percentiles: list[Percentile],
-    question: NumericQuestion,
-    stretch: float,
-    uniform_weight: float,
+def _mix_uniform(
+    distribution: NumericDistribution, question: NumericQuestion, uniform_weight: float
 ) -> NumericDistribution:
-    if stretch != 1.0:
-        percentiles = _stretch_percentiles(percentiles, question, stretch)
-    distribution = NumericDistribution.from_question(percentiles, question)
-    if uniform_weight <= 0.0:
-        return distribution
     cdf = distribution.get_cdf()
     last = len(cdf) - 1
     below = cdf[0].percentile  # P(outcome < lower bound)
@@ -824,50 +827,6 @@ def _thin_flat_stretches(points: list[Percentile]) -> list[Percentile]:
         kept.pop()
     kept.append(points[-1])
     return kept
-
-
-def _stretch_percentiles(
-    percentiles: list[Percentile], question: NumericQuestion, stretch: float
-) -> list[Percentile]:
-    ordered = sorted(percentiles, key=lambda p: p.percentile)
-    heights = [p.percentile for p in ordered]
-    values = [p.value for p in ordered]
-    median = float(np.interp(0.5, heights, values))
-    # A closed bound cannot be crossed; an open one can, as far as Metaculus
-    # accepts (the library rejects values more than 2 ranges beyond a bound).
-    width = question.upper_bound - question.lower_bound
-    margin = width * 1e-3
-    low = (
-        question.lower_bound - 1.5 * width
-        if question.open_lower_bound
-        else question.lower_bound + margin
-    )
-    high = (
-        question.upper_bound + 1.5 * width
-        if question.open_upper_bound
-        else question.upper_bound - margin
-    )
-    if question.zero_point is not None:
-        # Log-scaled: never reach or cross the zero point.
-        if question.zero_point < question.lower_bound:
-            low = max(low, question.zero_point + margin)
-        else:
-            high = min(high, question.zero_point - margin)
-    stretched = [
-        Percentile(
-            percentile=p.percentile,
-            value=min(high, max(low, median + stretch * (p.value - median))),
-        )
-        for p in ordered
-    ]
-    # Clipping can make neighbours equal; keep values strictly increasing.
-    for i in range(1, len(stretched)):
-        if stretched[i].value <= stretched[i - 1].value:
-            stretched[i] = Percentile(
-                percentile=stretched[i].percentile,
-                value=stretched[i - 1].value + margin * 1e-3,
-            )
-    return stretched
 
 
 def make_anthropic_llms() -> dict[str, GeneralLlm]:
