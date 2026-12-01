@@ -448,7 +448,9 @@ class FallTemplateBot2026(ForecastBot):
             """
         )
         uniform_weight = 0.0
-        if latest_value_not_found(research):
+        if not has_latest_value_line(research):
+            logger.warning(f"Missing LATEST VALUE line for URL {question.page_url}")
+        elif latest_value_not_found(research):
             uniform_weight = self._stale_data_uniform_weight
             logger.info(
                 f"Stale data: LATEST VALUE NOT FOUND for URL {question.page_url}; "
@@ -747,18 +749,29 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+def _first_research_line(research: str) -> str:
+    """The first non-empty line of the research, without markdown decoration."""
+    for line in research.splitlines():
+        text = line.strip().lstrip("#>*-_` ").strip()
+        if text:
+            return text
+    return ""
+
+
+def has_latest_value_line(research: str) -> bool:
+    """Whether the research opens with the LATEST VALUE line numeric questions ask for."""
+    return bool(re.match(r"LATEST VALUE", _first_research_line(research), re.IGNORECASE))
+
+
 def latest_value_not_found(research: str) -> bool:
     """
     Whether the research opens with "LATEST VALUE: NOT FOUND", the line the
     researcher is told to write for numeric questions when its searches did not
     return the latest figure. Markdown decoration around the line is ignored.
     """
-    for line in research.splitlines():
-        text = line.strip().lstrip("#>*-_` ").strip()
-        if not text:
-            continue
-        return bool(re.match(r"LATEST VALUE\W*NOT FOUND", text, re.IGNORECASE))
-    return False
+    return bool(
+        re.match(r"LATEST VALUE\W*NOT FOUND", _first_research_line(research), re.IGNORECASE)
+    )
 
 
 def widen_numeric_forecast(
