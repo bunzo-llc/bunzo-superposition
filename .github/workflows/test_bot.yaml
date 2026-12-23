@@ -1,51 +1,57 @@
+# On this branch only: runs the Opus 5.6 trial (trial/run_trial.py) instead of the test
+# questions. It reuses this file because GitHub starts a workflow by hand only if a file
+# of the same name is on main. Not meant to be merged.
 name: Test Bot
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "prepare = free, smoke and run = paid"
+        type: choice
+        options: [prepare, smoke, run]
+        default: prepare
+      cap_usd:
+        description: "Most to spend in this run, in USD (paid modes only, at most 45)"
+        default: "0"
+      batch_ids:
+        description: "Batches already sent, to read back instead of sending again"
+        default: ""
 
-# Add concurrency group to prevent parallel runs
 concurrency:
-  group: ${{ github.workflow }}
+  group: opus-5-6-trial
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: read
 
-# Daily job to run the simple forecast bot
 jobs:
-  forecast_job:
-    runs-on: ubuntu-24.04 # determines the machine that will run the job - keep as is
-    steps: # sets up the steps that will be run in order
-      # setup repository with all necessary dependencies - keep as is
-      - name: Check out repository
-        uses: actions/checkout@v4
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the trial reads main.py as it was on the day of each forecast
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install poetry
-        uses: snok/install-poetry@v1
+      - uses: snok/install-poetry@v1
         with:
           virtualenvs-create: true
           virtualenvs-in-project: true
-          installer-parallel: true
-      # Adding the below will make the workflow faster, but will mean you don't automatically get updates from forecasting-tools and other packages
-      # - name: Load cached venv
-      #   id: cached-poetry-dependencies
-      #   uses: actions/cache@v4
-      #   with:
-      #     path: .venv
-      #     key: venv-${{ runner.os }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('**/poetry.lock') }}
-      - name: Install dependencies
-        run: poetry install --no-interaction --no-root
-      - name: Run bot
-        run: |
-          poetry run python main.py --mode test_questions
-        # this reads the environment variables from the github repository.
-        # Store under Settings --> Secrets and variables --> Actions
+      - run: poetry install --no-interaction --no-root
+      - name: Install the Anthropic SDK (for the Batches API)
+        if: inputs.mode == 'run'
+        run: poetry run pip install "anthropic>=1,<2"
+      - name: Trial
+        run: poetry run python -u trial/run_trial.py
         env:
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }} # replace this with the name of the variable under which you stored your own Metaculus token
-          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
-          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
-          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          TRIAL_MODE: ${{ inputs.mode }}
+          TRIAL_CAP_USD: ${{ inputs.cap_usd }}
+          TRIAL_BATCH_IDS: ${{ inputs.batch_ids }}
+          GITHUB_TOKEN: ${{ github.token }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          # Only the paid modes get the key, so "prepare" cannot spend anything.
+          ANTHROPIC_API_KEY: ${{ inputs.mode != 'prepare' && secrets.ANTHROPIC_API_KEY || '' }}
