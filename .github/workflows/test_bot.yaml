@@ -12,7 +12,7 @@ on:
         options: [prepare, smoke, run]
         default: prepare
       cap_usd:
-        description: "Most to spend in this run, in USD (paid modes only, at most 45)"
+        description: "Most to spend in this run, in USD (paid modes only, at most 35)"
         default: "0"
       batch_ids:
         description: "Batches already sent, to read back instead of sending again"

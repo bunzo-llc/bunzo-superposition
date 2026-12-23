@@ -554,8 +554,8 @@ def main() -> None:
     cap = float(os.environ.get("TRIAL_CAP_USD") or 0)
     if mode not in ("prepare", "smoke", "run"):
         sys.exit(f"Unknown mode {mode}")
-    if mode != "prepare" and not 0 < cap <= 45:
-        sys.exit("A paid mode needs TRIAL_CAP_USD, above 0 and at most 45")
+    if mode != "prepare" and not 0 < cap <= 35:
+        sys.exit("A paid mode needs TRIAL_CAP_USD, above 0 and at most 35")
     block_writes_to_metaculus()
     shas = {m["sha"] for m in json.loads((ROOT / "trial" / "manifest.json").read_text())}
     bots = {sha: load_bot(sha) for sha in shas}
