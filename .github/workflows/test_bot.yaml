@@ -17,6 +17,9 @@ on:
       batch_ids:
         description: "Batches already sent, to read back instead of sending again"
         default: ""
+      control_types:
+        description: "Question types to forecast again with 5.5 too, e.g. multiple_choice"
+        default: ""
 
 concurrency:
   group: opus-5-6-trial
@@ -51,6 +54,7 @@ jobs:
           TRIAL_MODE: ${{ inputs.mode }}
           TRIAL_CAP_USD: ${{ inputs.cap_usd }}
           TRIAL_BATCH_IDS: ${{ inputs.batch_ids }}
+          TRIAL_CONTROL_TYPES: ${{ inputs.control_types }}
           GITHUB_TOKEN: ${{ github.token }}
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           # Only the paid modes get the key, so "prepare" cannot spend anything.

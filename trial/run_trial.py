@@ -522,6 +522,14 @@ def report(new: dict, old: dict) -> None:
     both = [p for p in old if p in new]
     if both:
         ratio = sum(new[p]["cost"] for p in both) / sum(old[p]["cost"] for p in both)
+        for kind in ("", "multiple_choice"):
+            paired = [
+                {"diff": new[p]["diff"] - old[p]["diff"]}
+                for p in both
+                if kind in ("", new[p]["case"]["json"]["type"])
+                and None not in (new[p]["diff"], old[p]["diff"])
+            ]
+            summarise(f"5.6 minus 5.5-again, same day same text, {kind or 'all'}", paired)
         print(f"COST_RATIO 5.6 / 5.5 on the same {len(both)} questions: {ratio:.2f}")
 
 
@@ -567,6 +575,9 @@ def main() -> None:
         asyncio.run(smoke(bots, cases))
     elif mode == "run":
         ids = os.environ.get("TRIAL_BATCH_IDS", "").split()
+        extra = os.environ.get("TRIAL_CONTROL_TYPES", "").split()
+        for case in cases:
+            case["control"] = case["control"] or case["json"]["type"] in extra
         answers = run_batches(cases, cap, ids)
         new = asyncio.run(score_model(bots, cases, answers, NEW_MODEL))
         old = asyncio.run(
