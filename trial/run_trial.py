@@ -429,7 +429,7 @@ async def rebuild_forecast(bot, case: dict, answers: list[dict]) -> list[float] 
                 )
             )
         except Exception as error:
-            print("PARSE_FAILED", case["post_id"], type(error).__name__)
+            print("PARSE_FAILED", case["post_id"], type(error).__name__, str(error)[:55])
     if len(predictions) < REQUIRED:
         return None
     combined = await bot._aggregate_predictions(predictions, case["question"])
@@ -447,7 +447,7 @@ async def score_model(bots, cases, answers, model) -> dict:
             try:
                 values = await rebuild_forecast(bots[case["sha"]], case, mine)
             except Exception as error:
-                print("AGGREGATE_FAILED", case["post_id"], type(error).__name__)
+                print("AGGREGATE_FAILED", case["post_id"], type(error).__name__, str(error)[:55])
                 values = None
         old = log_score(case["json"], case["posted"])
         return {
