@@ -847,7 +847,7 @@ def make_anthropic_llms() -> dict[str, GeneralLlm]:
     Every purpose is pinned to an Anthropic model so nothing falls back to the
     forecasting-tools defaults (retired Claude 3.x models or the Metaculus proxy).
 
-    Claude Opus 5.5 and Claude Haiku 5.5 reject `temperature` and manual thinking
+    Claude Opus 5.6 and Claude Haiku 5.5 reject `temperature` and manual thinking
     budgets, so temperature is left unset and `reasoning_effort` is not used
     (litellm turns it into a budget). Both models think adaptively at effort
     `medium` by default; to change that, pass `output_config={"effort": ...}`
@@ -856,7 +856,7 @@ def make_anthropic_llms() -> dict[str, GeneralLlm]:
     """
     return {
         "default": GeneralLlm(
-            model="anthropic/claude-opus-5-5",
+            model="anthropic/claude-opus-5-6",
             max_tokens=16000,
             timeout=300,
             allowed_tries=2,
