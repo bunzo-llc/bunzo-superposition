@@ -1,0 +1,35 @@
+name: Kanwa11 custom questions (never posts to Metaculus)
+on:
+  push:
+    branches: [kanwa11-forecast-2027]
+    paths: [kanwa11/RUN]
+permissions:
+  contents: write
+concurrency:
+  group: kanwa11-custom
+  cancel-in-progress: false
+jobs:
+  forecast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+      - run: poetry install --no-interaction --no-root
+      - name: Forecast without posting
+        run: poetry run python kanwa11/run_custom.py . kanwa11/questions.json kanwa11/results
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - name: Keep the untouched records
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kanwa11/results
+          git commit -m "Record the bot's 2027 forecasts, unedited" && git push
