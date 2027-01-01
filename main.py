@@ -49,6 +49,9 @@ from forecasting_tools import (
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
+# 入れている forecasting-tools 0.3.4 の CURRENT_AI_COMPETITION_ID が秋の大会（33121）を指すため
+SPRING_2027_TOURNAMENT_ID = 33232
+
 
 class FallTemplateBot2026(ForecastBot):
     """
@@ -991,7 +994,7 @@ if __name__ == "__main__":
     # piggyback on the forecasting_tools SDK constants and need updating
     # whenever those rotate seasons.
     TOURNAMENT_URLS = {
-        "tournament": "https://www.metaculus.com/tournament/fall-futureeval-2026/",
+        "tournament": "https://www.metaculus.com/tournament/spring-futureeval-2027/",
         "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup-fall-2026/",
         "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
     }
@@ -1003,7 +1006,7 @@ if __name__ == "__main__":
     if run_mode == "tournament":
         seasonal_tournament_reports = asyncio.run(
             template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                SPRING_2027_TOURNAMENT_ID, return_exceptions=True
             )
         )
         minibench_reports = asyncio.run(
